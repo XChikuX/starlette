@@ -6,6 +6,7 @@ from typing import NoReturn
 import anyio
 from brotli import MODE_FONT, MODE_GENERIC, MODE_TEXT, Compressor  # type: ignore[import-untyped]
 
+from starlette._utils import parse_accept_encoding
 from starlette.datastructures import Headers, MutableHeaders  # noqa: F401  (re-exported for parity with gzip.py)
 from starlette.middleware.gzip import (  # consider moving these into a common file
     DEFAULT_EXCLUDED_CONTENT_TYPES,
@@ -65,7 +66,7 @@ class BrotliMiddleware:
             return
 
         headers = Headers(scope=scope)
-        codings = self._parse_accept_encoding(headers.get("Accept-Encoding", ""))
+        codings = parse_accept_encoding(headers.get("Accept-Encoding", ""))
         wildcard_q = codings.get("*", 0.0)
         br_q = codings.get("br", wildcard_q)
         gzip_q = codings.get("gzip", wildcard_q)
@@ -105,34 +106,10 @@ class BrotliMiddleware:
         path = scope.get("path", "")
         return any(pattern.search(path) for pattern in self.excluded_handlers)
 
-    def _parse_accept_encoding(self, header: str) -> dict[str, float]:
-        # Parse Accept-Encoding into {coding: q-value}. Content codings are
-        # case-insensitive (RFC 7231 §5.3.4); q defaults to 1.0 and q=0 refuses.
-        codings: dict[str, float] = {}
-        for part in header.split(","):
-            part = part.strip()
-            if not part:
-                continue
-            pieces = part.split(";")
-            coding = pieces[0].strip().lower()
-            if not coding:
-                continue
-            q = 1.0
-            for param in pieces[1:]:
-                param = param.strip()
-                if param.startswith("q="):
-                    try:
-                        q = float(param[2:])
-                        if not 0.0 <= q <= 1.0:
-                            q = 1.0
-                    except ValueError:
-                        q = 1.0
-            codings[coding] = q
-        return codings
-
 
 class BrotliResponder(IdentityResponder):
     content_encoding = "br"
+    compresses_pathsend = True
 
     def __init__(
         self,
@@ -153,7 +130,7 @@ class BrotliResponder(IdentityResponder):
         self.lgblock = lgblock
         self.thread_minimum_size = thread_minimum_size
         # Lazy-init: only allocate a brotli.Compressor when we actually need to
-        # compress. This avoids paying the cost for pathsend / small / excluded
+        # compress. This avoids paying the cost for small / excluded
         # responses that never reach apply_compression.
         self._compressor: Compressor | None = None
 
@@ -170,7 +147,7 @@ class BrotliResponder(IdentityResponder):
 
     async def apply_compression(self, body: bytes, *, more_body: bool) -> bytes:
         # Must call finish() on final empty chunk to write brotli end-of-stream marker.
-        # Compressor is lazy-init'd; skipped for small/SSE/pathsend/already-encoded responses.
+        # Compressor is lazy-init'd; skipped for small/SSE/already-encoded responses.
         if len(body) >= self.thread_minimum_size:
             # Offload large bodies to worker thread via Starlette's gzip capacity limiter.
             limiter = _get_gzip_capacity_limiter()

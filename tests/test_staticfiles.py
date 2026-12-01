@@ -682,3 +682,75 @@ def test_staticfiles_relative_directory_symlinks(test_client_factory: TestClient
     response = client.get("/example.txt")
     assert response.status_code == 200
     assert response.text == "123\n"
+
+
+@pytest.fixture
+def precompressed_dir(tmp_path: Path) -> Path:
+    (tmp_path / "app.js").write_text("plain")
+    (tmp_path / "app.js.br").write_bytes(b"brotli-bytes")
+    (tmp_path / "app.js.gz").write_bytes(b"gzip-bytes")
+    (tmp_path / "only-gz.css").write_text("plain")
+    (tmp_path / "only-gz.css.gz").write_bytes(b"gzip-bytes")
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    ("path", "accept_encoding", "body", "encoding"),
+    [
+        ("/app.js", "gzip, br", b"brotli-bytes", "br"),
+        ("/app.js", "br;q=0, gzip", b"gzip-bytes", "gzip"),
+        ("/app.js", "*", b"brotli-bytes", "br"),
+        ("/only-gz.css", "br, gzip", b"gzip-bytes", "gzip"),
+    ],
+)
+def test_staticfiles_precompressed(
+    precompressed_dir: Path,
+    test_client_factory: TestClientFactory,
+    path: str,
+    accept_encoding: str,
+    body: bytes,
+    encoding: str,
+) -> None:
+    app = StaticFiles(directory=precompressed_dir, precompressed=True)
+    client = test_client_factory(app)
+    # Stream so httpx doesn't try to decode our fake compressed bytes.
+    with client.stream("GET", path, headers={"accept-encoding": accept_encoding}) as response:
+        raw = b"".join(response.iter_raw())
+    assert response.status_code == 200
+    assert raw == body
+    assert response.headers["content-encoding"] == encoding
+    assert response.headers["vary"] == "Accept-Encoding"
+    assert response.headers["content-type"].startswith(("text/javascript", "text/css"))
+
+
+@pytest.mark.parametrize(
+    ("precompressed", "headers"),
+    [
+        (True, {"accept-encoding": "identity"}),
+        (True, {"accept-encoding": "br", "range": "bytes=0-1"}),
+        (False, {"accept-encoding": "br"}),
+    ],
+)
+def test_staticfiles_precompressed_falls_back_to_original(
+    precompressed_dir: Path,
+    test_client_factory: TestClientFactory,
+    precompressed: bool,
+    headers: dict[str, str],
+) -> None:
+    app = StaticFiles(directory=precompressed_dir, precompressed=precompressed)
+    client = test_client_factory(app)
+    response = client.get("/app.js", headers=headers)
+    assert "content-encoding" not in response.headers
+    assert response.content.startswith(b"pl")
+
+
+def test_staticfiles_precompressed_ignores_non_file_sibling(
+    tmp_path: Path, test_client_factory: TestClientFactory
+) -> None:
+    (tmp_path / "app.js").write_text("plain")
+    (tmp_path / "app.js.br").mkdir()
+    app = StaticFiles(directory=tmp_path, precompressed=True)
+    client = test_client_factory(app)
+    response = client.get("/app.js", headers={"accept-encoding": "br"})
+    assert response.text == "plain"
+    assert "content-encoding" not in response.headers

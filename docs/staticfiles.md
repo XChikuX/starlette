@@ -3,13 +3,14 @@ Starlette also includes a `StaticFiles` class for serving files in a given direc
 
 ### StaticFiles
 
-Signature: `StaticFiles(directory=None, packages=None, html=False, check_dir=True, follow_symlink=False)`
+Signature: `StaticFiles(directory=None, packages=None, html=False, check_dir=True, follow_symlink=False, precompressed=False)`
 
 * `directory` - A string or [os.PathLike][pathlike] denoting a directory path.
 * `packages` - A list of strings or list of tuples of strings of python packages.
 * `html` - Run in HTML mode. Automatically loads `index.html` for directories if such file exist.
 * `check_dir` - Ensure that the directory exists upon instantiation. Defaults to `True`.
 * `follow_symlink` - A boolean indicating if symbolic links for files and directories should be followed. Defaults to `False`.
+* `precompressed` - Serve a `<file>.br` or `<file>.gz` sibling when the client accepts that encoding. Defaults to `False`.
 
 You can combine this ASGI application with Starlette's routing to provide
 comprehensive static file serving.
@@ -62,5 +63,21 @@ routes=[
 You may prefer to include static files directly inside the "static" directory
 rather than using Python packaging to include static files, but it can be useful
 for bundling up reusable components.
+
+### Precompressed files
+
+If you compress assets at build time, `precompressed=True` makes `StaticFiles` serve
+`app.js.br` (or `app.js.gz`) in place of `app.js` when the client's `Accept-Encoding`
+allows it. Brotli is preferred over gzip. Range requests always get the original file.
+
+```python
+Mount('/static', app=StaticFiles(directory='static', precompressed=True), name="static")
+```
+
+This matters most when the server supports the `http.response.pathsend` extension
+(Granian, for example). A precompressed file still goes out zero-copy. Without a
+sibling, `GZipMiddleware` and `BrotliMiddleware` read and compress the file
+themselves, so you get compression but lose zero-copy for that file. Content types
+the middleware excludes, like images, are still sent zero-copy.
 
 [pathlike]: https://docs.python.org/3/library/os.html#os.PathLike

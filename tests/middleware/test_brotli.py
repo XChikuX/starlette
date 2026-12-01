@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
+import brotli  # type: ignore[import-untyped]
 import httpx2 as httpx
 import pytest
 
+from starlette._utils import parse_accept_encoding
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.brotli import BrotliMiddleware, Mode
 from starlette.requests import Request
-from starlette.responses import ContentStream, PlainTextResponse, Response, StreamingResponse
+from starlette.responses import ContentStream, FileResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.types import Message, Receive, Scope, Send
 from starlette.websockets import WebSocket
@@ -231,7 +234,7 @@ def test_brotli_accept_encoding_parsing(
 
 
 def test_parse_accept_encoding_handles_malformed_input() -> None:
-    parse = BrotliMiddleware(_make_app())._parse_accept_encoding
+    parse = parse_accept_encoding
     # Empty segments (e.g. trailing comma) are skipped.
     assert parse("br,") == {"br": 1.0}
     # Empty coding token (e.g. ";q=0.5") is skipped.
@@ -356,13 +359,13 @@ def test_brotli_pathsend_event_is_passed_through_unchanged() -> None:
             {
                 "type": "http.response.start",
                 "status": 200,
-                "headers": [(b"content-type", b"text/plain")],
+                "headers": [(b"content-type", b"image/png")],
             }
         )
         await send(
             {
                 "type": "http.response.pathsend",
-                "path": "/tmp/some-file.txt",
+                "path": "/tmp/some-file.png",
             }
         )
 
@@ -392,7 +395,7 @@ def test_brotli_pathsend_event_is_passed_through_unchanged() -> None:
 
     asyncio.run(run())
 
-    # The pathsend branch must:
+    # An excluded content type keeps zero-copy, so the pathsend branch must:
     #  - forward the initial start message unchanged
     #  - forward the pathsend event unchanged
     #  - NOT set Content-Encoding: br (no compression)
@@ -402,7 +405,33 @@ def test_brotli_pathsend_event_is_passed_through_unchanged() -> None:
     headers = dict(received[0]["headers"])
     assert b"content-encoding" not in headers
     assert received[1]["type"] == "http.response.pathsend"
-    assert received[1]["path"] == "/tmp/some-file.txt"
+    assert received[1]["path"] == "/tmp/some-file.png"
+
+
+def test_brotli_compresses_pathsend_for_compressible_types(tmp_path: Path) -> None:
+    path = tmp_path / "app.js"
+    content = b"console.log('hi');\n" * 1000
+    path.write_bytes(content)
+    received: list[Message] = []
+
+    async def capturing_send(message: Message) -> None:
+        received.append(message)
+
+    async def receive() -> Message:  # pragma: no cover
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    scope: Scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/app.js",
+        "headers": [(b"accept-encoding", b"br")],
+        "extensions": {"http.response.pathsend": {}},
+    }
+    asyncio.run(BrotliMiddleware(FileResponse(path))(scope, receive, capturing_send))
+
+    assert all(m["type"] == "http.response.body" for m in received[1:])
+    assert dict(received[0]["headers"])[b"content-encoding"] == b"br"
+    assert brotli.decompress(b"".join(m["body"] for m in received[1:])) == content
 
 
 # ---------------------------------------------------------------------------

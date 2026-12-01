@@ -3,6 +3,7 @@ from __future__ import annotations
 import zlib
 from typing import NoReturn
 
+import anyio
 import anyio.lowlevel
 import anyio.to_thread
 
@@ -26,6 +27,8 @@ DEFAULT_EXCLUDED_CONTENT_TYPES = (
     "text/event-stream",
     "video/*",
 )
+
+PATHSEND_CHUNK_SIZE = 64 * 1024
 
 _gzip_capacity_limiter: anyio.lowlevel.RunVar[anyio.CapacityLimiter] = anyio.lowlevel.RunVar("_gzip_capacity_limiter")
 
@@ -81,6 +84,9 @@ class GZipMiddleware:
 
 class IdentityResponder:
     content_encoding: str
+    # Subclasses that actually compress set this so pathsend bodies get read
+    # and compressed instead of bypassing the compressor.
+    compresses_pathsend = False
 
     def __init__(
         self,
@@ -171,8 +177,18 @@ class IdentityResponder:
             await self.send(message)
         elif message_type in ("http.response.early_hint", "http.response.trailers"):
             await self.send(message)
+        elif message_type == "http.response.pathsend" and self.compresses_pathsend:
+            # Pathsend would skip compression entirely. Give up zero-copy and
+            # stream the file through the compressor instead.
+            async with await anyio.open_file(message["path"], "rb") as file:
+                more_body = True
+                while more_body:
+                    chunk = await file.read(PATHSEND_CHUNK_SIZE)
+                    more_body = len(chunk) == PATHSEND_CHUNK_SIZE
+                    await self.send_with_compression(
+                        {"type": "http.response.body", "body": chunk, "more_body": more_body}
+                    )
         elif message_type == "http.response.pathsend":  # pragma: no branch
-            # Don't apply GZip to pathsend responses
             await self.send(self.initial_message)
             await self.send(message)
 
@@ -187,6 +203,7 @@ class IdentityResponder:
 
 class GZipResponder(IdentityResponder):
     content_encoding = "gzip"
+    compresses_pathsend = True
 
     def __init__(
         self,

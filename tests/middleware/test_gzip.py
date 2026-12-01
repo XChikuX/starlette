@@ -268,43 +268,58 @@ async def test_gzip_passes_through_early_hints(encoding: str) -> None:
     assert body == b"hello"
 
 
-@pytest.mark.anyio
-async def test_gzip_ignored_for_pathsend_responses(tmpdir: Path) -> None:
-    path = tmpdir / "example.txt"
-    with path.open("w") as file:
-        file.write("<file content>")
-
+async def _pathsend_events(path: Path, accept_encoding: bytes) -> list[Message]:
     events: list[Message] = []
-
-    async def endpoint_with_pathsend(request: Request) -> FileResponse:
-        _ = await request.body()
-        return FileResponse(path)
-
-    app = Starlette(
-        routes=[Route("/", endpoint=endpoint_with_pathsend)],
-        middleware=[Middleware(GZipMiddleware)],
-    )
-
+    app = GZipMiddleware(FileResponse(path))
     scope = {
         "type": "http",
-        "version": "3",
         "method": "GET",
         "path": "/",
-        "headers": [(b"accept-encoding", b"gzip, text")],
+        "headers": [(b"accept-encoding", accept_encoding)],
         "extensions": {"http.response.pathsend": {}},
     }
 
-    async def receive() -> Message:
+    async def receive() -> Message:  # pragma: no cover
         return {"type": "http.request", "body": b"", "more_body": False}
 
     async def send(message: Message) -> None:
         events.append(message)
 
     await app(scope, receive, send)
+    return events
 
-    assert len(events) == 2
-    assert events[0]["type"] == "http.response.start"
-    assert events[1]["type"] == "http.response.pathsend"
+
+@pytest.mark.anyio
+async def test_gzip_compresses_pathsend_responses(tmp_path: Path) -> None:
+    path = tmp_path / "example.txt"
+    content = b"x" * 200_000  # spans several read chunks
+    path.write_bytes(content)
+
+    events = await _pathsend_events(path, b"gzip")
+
+    assert [e["type"] for e in events[1:]] == ["http.response.body"] * (len(events) - 1)
+    headers = dict(events[0]["headers"])
+    assert headers[b"content-encoding"] == b"gzip"
+    assert b"content-length" not in headers
+    body = b"".join(e["body"] for e in events[1:])
+    assert zlib.decompress(body, 16 + zlib.MAX_WBITS) == content
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("filename", "accept_encoding"),
+    [("example.png", b"gzip"), ("example.txt", b"identity")],
+)
+async def test_gzip_passes_through_pathsend_when_not_compressing(
+    tmp_path: Path, filename: str, accept_encoding: bytes
+) -> None:
+    path = tmp_path / filename
+    path.write_bytes(b"x" * 4000)
+
+    events = await _pathsend_events(path, accept_encoding)
+
+    assert [e["type"] for e in events] == ["http.response.start", "http.response.pathsend"]
+    assert b"content-encoding" not in dict(events[0]["headers"])
 
 
 def test_gzip_ignored_on_range_responses(tmp_path: Path, test_client_factory: TestClientFactory) -> None:
