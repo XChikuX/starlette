@@ -150,3 +150,28 @@ def get_route_path(scope: Scope) -> str:
         return path[len(root_path) :]
 
     return path
+
+
+def parse_accept_encoding(header: str) -> dict[str, float]:
+    """Parse an Accept-Encoding header into `{coding: q-value}`.
+
+    Content codings are case-insensitive (RFC 9110 §12.5.3); q defaults to 1.0 and q=0 refuses.
+    """
+    codings: dict[str, float] = {}
+    for part in header.split(","):
+        pieces = part.split(";")
+        coding = pieces[0].strip().lower()
+        if not coding:
+            continue
+        q = 1.0
+        for param in pieces[1:]:
+            param = param.strip()
+            if param.startswith("q="):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    q = 1.0
+                if not 0.0 <= q <= 1.0:
+                    q = 1.0
+        codings[coding] = q
+    return codings

@@ -10,7 +10,7 @@ from typing import Union
 import anyio
 import anyio.to_thread
 
-from starlette._utils import get_route_path
+from starlette._utils import get_route_path, parse_accept_encoding
 from starlette.datastructures import URL, Headers
 from starlette.exceptions import HTTPException
 from starlette.responses import FileResponse, RedirectResponse, Response
@@ -46,6 +46,7 @@ class StaticFiles:
         html: bool = False,
         check_dir: bool = True,
         follow_symlink: bool = False,
+        precompressed: bool = False,
     ) -> None:
         self.directory = directory
         self.packages = packages
@@ -53,6 +54,7 @@ class StaticFiles:
         self.html = html
         self.config_checked = False
         self.follow_symlink = follow_symlink
+        self.precompressed = precompressed
         if check_dir and directory is not None and not os.path.isdir(directory):
             raise RuntimeError(f"Directory '{directory}' does not exist")
 
@@ -135,7 +137,7 @@ class StaticFiles:
 
         if stat_result and stat.S_ISREG(stat_result.st_mode):
             # We have a static file to serve.
-            return self.file_response(full_path, stat_result, scope)
+            return await self._file_response(full_path, stat_result, scope)
 
         elif stat_result and stat.S_ISDIR(stat_result.st_mode) and self.html:
             # We're in HTML mode, and have got a directory URL.
@@ -148,7 +150,7 @@ class StaticFiles:
                     url = URL(scope=scope)
                     url = url.replace(path=url.path + "/")
                     return RedirectResponse(url=url)
-                return self.file_response(full_path, stat_result, scope)
+                return await self._file_response(full_path, stat_result, scope)
 
         if self.html:
             # Check for '404.html' if we're in HTML mode.
@@ -178,19 +180,58 @@ class StaticFiles:
                 continue
         return "", None
 
+    async def _file_response(self, full_path: PathLike, stat_result: os.stat_result, scope: Scope) -> Response:
+        if self.precompressed:
+            variant = await anyio.to_thread.run_sync(self.find_precompressed, full_path, Headers(scope=scope))
+            if variant is not None:
+                variant_path, variant_stat, encoding = variant
+                return self.file_response(variant_path, variant_stat, scope, content_encoding=encoding)
+        return self.file_response(full_path, stat_result, scope)
+
     def file_response(
         self,
         full_path: PathLike,
         stat_result: os.stat_result,
         scope: Scope,
         status_code: int = 200,
+        content_encoding: str | None = None,
     ) -> Response:
         request_headers = Headers(scope=scope)
 
+        # For a precompressed sibling, Content-Type is still guessed from the
+        # original suffix ("app.js.br" -> text/javascript).
         response = FileResponse(full_path, status_code=status_code, stat_result=stat_result)
+        if content_encoding is not None:
+            response.headers["Content-Encoding"] = content_encoding
+            response.headers["Vary"] = "Accept-Encoding"
         if self.is_not_modified(response.headers, request_headers):
             return NotModifiedResponse(response.headers)
         return response
+
+    def find_precompressed(
+        self, full_path: PathLike, request_headers: Headers
+    ) -> tuple[str, os.stat_result, str] | None:
+        """
+        Return a build-time `<file>.br` / `<file>.gz` sibling the client accepts, if one exists.
+
+        Serving it keeps the zero-copy pathsend path while still sending a compressed body.
+        """
+        if "range" in request_headers:
+            # A byte range over the compressed representation would be wrong.
+            return None
+        codings = parse_accept_encoding(request_headers.get("accept-encoding", ""))
+        wildcard_q = codings.get("*", 0.0)
+        for encoding, suffix in (("br", ".br"), ("gzip", ".gz")):
+            if codings.get(encoding, wildcard_q) <= 0:
+                continue
+            candidate = f"{full_path}{suffix}"
+            try:
+                stat_result = os.stat(candidate)
+            except OSError:
+                continue
+            if stat.S_ISREG(stat_result.st_mode):
+                return candidate, stat_result, encoding
+        return None
 
     async def check_config(self) -> None:
         """
