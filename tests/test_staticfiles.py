@@ -7,8 +7,10 @@ from typing import Any
 
 import anyio
 import pytest
+from fastapi import FastAPI
 
 from starlette.applications import Starlette
+from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
@@ -754,3 +756,92 @@ def test_staticfiles_precompressed_ignores_non_file_sibling(
     response = client.get("/app.js", headers={"accept-encoding": "br"})
     assert response.text == "plain"
     assert "content-encoding" not in response.headers
+
+
+def test_staticfiles_precompressed_is_on_by_default(
+    precompressed_dir: Path, test_client_factory: TestClientFactory
+) -> None:
+    client = test_client_factory(StaticFiles(directory=precompressed_dir))
+    with client.stream("GET", "/app.js", headers={"accept-encoding": "br"}) as response:
+        assert b"".join(response.iter_raw()) == b"brotli-bytes"
+    assert response.headers["content-encoding"] == "br"
+
+
+def test_staticfiles_precompressed_not_modified(
+    precompressed_dir: Path, test_client_factory: TestClientFactory
+) -> None:
+    client = test_client_factory(StaticFiles(directory=precompressed_dir))
+    with client.stream("GET", "/app.js", headers={"accept-encoding": "br"}) as response:
+        sibling_etag = response.headers["etag"]
+    identity_etag = client.get("/app.js", headers={"accept-encoding": "identity"}).headers["etag"]
+    assert sibling_etag != identity_etag
+
+    response = client.get("/app.js", headers={"accept-encoding": "br", "if-none-match": sibling_etag})
+    assert response.status_code == 304
+    assert response.headers["vary"] == "Accept-Encoding"
+
+    # A validator for the other representation must not produce a 304.
+    with client.stream("GET", "/app.js", headers={"accept-encoding": "br", "if-none-match": identity_etag}) as response:
+        assert response.status_code == 200
+        assert response.headers["content-encoding"] == "br"
+
+
+def test_staticfiles_precompressed_not_modified_without_sibling(
+    tmp_path: Path, test_client_factory: TestClientFactory
+) -> None:
+    (tmp_path / "app.js").write_text("plain")
+    client = test_client_factory(StaticFiles(directory=tmp_path))
+    etag = client.get("/app.js", headers={"accept-encoding": "br"}).headers["etag"]
+
+    for accept_encoding in ("br", "identity"):
+        response = client.get("/app.js", headers={"accept-encoding": accept_encoding, "if-none-match": etag})
+        assert response.status_code == 304
+
+
+@pytest.mark.parametrize("path", ["/app.js", "/no-sibling.js"])
+def test_staticfiles_precompressed_through_file_response(
+    precompressed_dir: Path, test_client_factory: TestClientFactory, path: str
+) -> None:
+    (precompressed_dir / "no-sibling.js").write_text("plain")
+    tasks: list[str] = []
+
+    # Mirrors FastAPI's frontend: it calls file_response() directly, then adds
+    # dependency headers and background tasks before sending the response.
+    class FrontendLikeStaticFiles(StaticFiles):
+        async def get_response(self, path: str, scope: Any) -> Response:
+            full_path, stat_result = await anyio.to_thread.run_sync(self.lookup_path, path)
+            assert stat_result is not None
+            response = self.file_response(full_path, stat_result, scope, status_code=404)
+            response.headers.raw.append((b"x-dependency", b"1"))
+            response.background = BackgroundTask(tasks.append, "ran")
+            return response
+
+    client = test_client_factory(FrontendLikeStaticFiles(directory=precompressed_dir))
+    with client.stream("GET", path, headers={"accept-encoding": "br"}) as response:
+        b"".join(response.iter_raw())
+    assert response.status_code == 404
+    assert response.headers.get("content-encoding") == ("br" if path == "/app.js" else None)
+    assert response.headers["x-dependency"] == "1"
+    assert tasks == ["ran"]
+
+    tasks.clear()
+    response = client.get(path, headers={"accept-encoding": "br", "if-none-match": response.headers["etag"]})
+    assert response.status_code == 304
+    assert response.headers["x-dependency"] == "1"
+    assert tasks == ["ran"]
+
+
+def test_staticfiles_precompressed_with_fastapi_frontend(
+    precompressed_dir: Path, test_client_factory: TestClientFactory
+) -> None:
+    (precompressed_dir / "index.html").write_text("<html>")
+    (precompressed_dir / "index.html.br").write_bytes(b"brotli-html")
+    app = FastAPI()
+    app.frontend("/", directory=precompressed_dir)
+    client = test_client_factory(app)
+
+    for path, body in (("/", b"brotli-html"), ("/app.js", b"brotli-bytes")):
+        with client.stream("GET", path, headers={"accept-encoding": "br"}) as response:
+            assert b"".join(response.iter_raw()) == body
+        assert response.headers["content-encoding"] == "br"
+        assert response.headers["content-length"] == str(len(body))

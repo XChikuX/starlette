@@ -46,7 +46,7 @@ class StaticFiles:
         html: bool = False,
         check_dir: bool = True,
         follow_symlink: bool = False,
-        precompressed: bool = False,
+        precompressed: bool = True,
     ) -> None:
         self.directory = directory
         self.packages = packages
@@ -137,7 +137,7 @@ class StaticFiles:
 
         if stat_result and stat.S_ISREG(stat_result.st_mode):
             # We have a static file to serve.
-            return await self._file_response(full_path, stat_result, scope)
+            return self.file_response(full_path, stat_result, scope)
 
         elif stat_result and stat.S_ISDIR(stat_result.st_mode) and self.html:
             # We're in HTML mode, and have got a directory URL.
@@ -150,7 +150,7 @@ class StaticFiles:
                     url = URL(scope=scope)
                     url = url.replace(path=url.path + "/")
                     return RedirectResponse(url=url)
-                return await self._file_response(full_path, stat_result, scope)
+                return self.file_response(full_path, stat_result, scope)
 
         if self.html:
             # Check for '404.html' if we're in HTML mode.
@@ -180,30 +180,20 @@ class StaticFiles:
                 continue
         return "", None
 
-    async def _file_response(self, full_path: PathLike, stat_result: os.stat_result, scope: Scope) -> Response:
-        if self.precompressed:
-            variant = await anyio.to_thread.run_sync(self.find_precompressed, full_path, Headers(scope=scope))
-            if variant is not None:
-                variant_path, variant_stat, encoding = variant
-                return self.file_response(variant_path, variant_stat, scope, content_encoding=encoding)
-        return self.file_response(full_path, stat_result, scope)
-
     def file_response(
         self,
         full_path: PathLike,
         stat_result: os.stat_result,
         scope: Scope,
         status_code: int = 200,
-        content_encoding: str | None = None,
     ) -> Response:
         request_headers = Headers(scope=scope)
+        if self.precompressed and self._precompressed_candidates(request_headers):
+            # Finding the sibling needs os.stat(), which can't run here on the
+            # event loop. Defer the choice to the awaited __call__().
+            return _PrecompressedFileResponse(self, full_path, stat_result, request_headers, status_code)
 
-        # For a precompressed sibling, Content-Type is still guessed from the
-        # original suffix ("app.js.br" -> text/javascript).
         response = FileResponse(full_path, status_code=status_code, stat_result=stat_result)
-        if content_encoding is not None:
-            response.headers["Content-Encoding"] = content_encoding
-            response.headers["Vary"] = "Accept-Encoding"
         if self.is_not_modified(response.headers, request_headers):
             return NotModifiedResponse(response.headers)
         return response
@@ -216,14 +206,7 @@ class StaticFiles:
 
         Serving it keeps the zero-copy pathsend path while still sending a compressed body.
         """
-        if "range" in request_headers:
-            # A byte range over the compressed representation would be wrong.
-            return None
-        codings = parse_accept_encoding(request_headers.get("accept-encoding", ""))
-        wildcard_q = codings.get("*", 0.0)
-        for encoding, suffix in (("br", ".br"), ("gzip", ".gz")):
-            if codings.get(encoding, wildcard_q) <= 0:
-                continue
+        for encoding, suffix in self._precompressed_candidates(request_headers):
             candidate = f"{full_path}{suffix}"
             try:
                 stat_result = os.stat(candidate)
@@ -232,6 +215,18 @@ class StaticFiles:
             if stat.S_ISREG(stat_result.st_mode):
                 return candidate, stat_result, encoding
         return None
+
+    def _precompressed_candidates(self, request_headers: Headers) -> list[tuple[str, str]]:
+        if "range" in request_headers:
+            # A byte range over the compressed representation would be wrong.
+            return []
+        codings = parse_accept_encoding(request_headers.get("accept-encoding", ""))
+        wildcard_q = codings.get("*", 0.0)
+        return [
+            (encoding, suffix)
+            for encoding, suffix in (("br", ".br"), ("gzip", ".gz"))
+            if codings.get(encoding, wildcard_q) > 0
+        ]
 
     async def check_config(self) -> None:
         """
@@ -270,3 +265,40 @@ class StaticFiles:
             pass
 
         return False
+
+
+class _PrecompressedFileResponse(FileResponse):
+    """
+    Chooses between a file and its `.br`/`.gz` sibling when awaited, so the lookup
+    can run in a thread. Subclasses that call `file_response()` directly (like
+    FastAPI's frontend static files) get precompressed siblings this way too.
+    """
+
+    def __init__(
+        self,
+        static: StaticFiles,
+        path: PathLike,
+        stat_result: os.stat_result,
+        request_headers: Headers,
+        status_code: int,
+    ) -> None:
+        super().__init__(path, status_code=status_code, stat_result=stat_result)
+        self.static = static
+        self.request_headers = request_headers
+        self.own_header_count = len(self.raw_headers)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        variant = await anyio.to_thread.run_sync(self.static.find_precompressed, self.path, self.request_headers)
+        path, stat_result = (variant[0], variant[1]) if variant else (self.path, self.stat_result)
+        response: Response = FileResponse(path, status_code=self.status_code, stat_result=stat_result)
+        if variant is not None:
+            # Content-Type is still guessed from the original suffix ("app.js.br" -> text/javascript).
+            response.headers["Content-Encoding"] = variant[2]
+            response.headers["Vary"] = "Accept-Encoding"
+        if self.static.is_not_modified(response.headers, self.request_headers):
+            response = NotModifiedResponse(response.headers)
+        # Carry over headers appended and the background task set after
+        # file_response() returned. FastAPI's frontend does both for dependencies.
+        response.raw_headers.extend(self.raw_headers[self.own_header_count :])
+        response.background = self.background
+        await response(scope, receive, send)
