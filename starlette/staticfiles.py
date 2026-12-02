@@ -285,21 +285,20 @@ class _PrecompressedFileResponse(FileResponse):
         super().__init__(path, status_code=status_code, stat_result=stat_result)
         self.static = static
         self.request_headers = request_headers
+        self.own_header_count = len(self.raw_headers)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         variant = await anyio.to_thread.run_sync(self.static.find_precompressed, self.path, self.request_headers)
-        if variant is None:
-            if self.static.is_not_modified(self.headers, self.request_headers):
-                return await NotModifiedResponse(self.headers)(scope, receive, send)
-            return await super().__call__(scope, receive, send)
-
-        variant_path, variant_stat, encoding = variant
-        # Content-Type is still guessed from the original suffix ("app.js.br" -> text/javascript).
-        response: Response = FileResponse(
-            variant_path, status_code=self.status_code, stat_result=variant_stat, background=self.background
-        )
-        response.headers["Content-Encoding"] = encoding
-        response.headers["Vary"] = "Accept-Encoding"
+        path, stat_result = (variant[0], variant[1]) if variant else (self.path, self.stat_result)
+        response: Response = FileResponse(path, status_code=self.status_code, stat_result=stat_result)
+        if variant is not None:
+            # Content-Type is still guessed from the original suffix ("app.js.br" -> text/javascript).
+            response.headers["Content-Encoding"] = variant[2]
+            response.headers["Vary"] = "Accept-Encoding"
         if self.static.is_not_modified(response.headers, self.request_headers):
             response = NotModifiedResponse(response.headers)
+        # Carry over headers appended and the background task set after
+        # file_response() returned. FastAPI's frontend does both for dependencies.
+        response.raw_headers.extend(self.raw_headers[self.own_header_count :])
+        response.background = self.background
         await response(scope, receive, send)

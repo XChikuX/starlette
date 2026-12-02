@@ -211,6 +211,9 @@ def make_bypass_messages(case: BypassCase) -> tuple[Message, ...]:
         headers.append((b"content-encoding", b"br"))
     elif case.reason == "event-stream":
         headers[0] = (b"content-type", b"text/event-stream")
+    elif case.reason == "pathsend":
+        # Compressible pathsend responses are read and compressed; only excluded types bypass.
+        headers[0] = (b"content-type", b"image/png")
 
     response_start: Message = {"type": "http.response.start", "status": 200, "headers": headers}
     if case.reason == "pathsend":
